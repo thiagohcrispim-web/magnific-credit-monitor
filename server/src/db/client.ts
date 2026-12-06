@@ -34,7 +34,12 @@ export async function runMigrations(): Promise<void> {
   for (const file of files) {
     if (appliedNames.has(file)) continue;
     const sql = readFileSync(join(dir, file), "utf-8");
+    // Remove comentários "--" antes de dividir: um ";" dentro de comentário gerava
+    // um trecho só de comentário, que o libsql rejeita (SQL_PARSE_ERROR).
     const statements = sql
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("--"))
+      .join("\n")
       .split(";")
       .map((s) => s.trim())
       .filter(Boolean);
