@@ -3,6 +3,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { config } from "../../config.js";
 import { refreshAccessToken } from "./oauth.js";
 import { getRefreshToken } from "./tokenStore.js";
+import { loadRefreshToken, saveRotatedToken } from "./tokenRotation.js";
+import { getDb } from "../../db/client.js";
 
 interface CachedAuth {
   accessToken: string;
@@ -15,13 +17,27 @@ async function getAccessToken(accountId: string): Promise<string> {
   const cached = authCache.get(accountId);
   if (cached && cached.expiresAt > Date.now() + 30_000) return cached.accessToken;
 
-  const stored = getRefreshToken(accountId);
+  const db = getDb();
+  const envToken = process.env[`MAGNIFIC_REFRESH_TOKEN_${accountId.toUpperCase()}`];
+  const stored = await loadRefreshToken(db, accountId, getRefreshToken(accountId), envToken);
   if (!stored) {
     throw new Error(
       `Nenhum refresh token para a conta "${accountId}". Rode: npm run login:magnific -- ${accountId}`
     );
   }
-  const tokens = await refreshAccessToken(stored.clientId, stored.refreshToken);
+  let tokens;
+  try {
+    tokens = await refreshAccessToken(stored.clientId, stored.refreshToken);
+  } catch (err) {
+    throw new Error(
+      `${(err as Error).message}\nRefresh token inválido para "${accountId}". ` +
+        `Rode: npm run login:magnific -- ${accountId} e atualize MAGNIFIC_REFRESH_TOKEN_${accountId.toUpperCase()}.`
+    );
+  }
+  // O provedor troca o refresh token a cada renovação: guarda o novo, senão o próximo refresh falha.
+  if (tokens.refresh_token && tokens.refresh_token !== stored.refreshToken) {
+    await saveRotatedToken(db, accountId, stored.clientId, tokens.refresh_token, envToken);
+  }
   authCache.set(accountId, { accessToken: tokens.access_token, expiresAt: Date.now() + tokens.expires_in * 1000 });
   // Token mudou: descarta o client MCP em cache para reconectar com o header novo.
   clients.delete(accountId);
