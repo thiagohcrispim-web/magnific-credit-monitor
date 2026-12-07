@@ -54,6 +54,7 @@ export async function syncCreations(db: Client, accountId: string, provider: Pro
     let maxCreatedAt = since;
     let total = 0;
     let withRealCost = 0;
+    let skipped = 0;
     const savePage = async (creations: CreationRecord[]) => {
       if (creations.length === 0) return;
       const realCosts = provider.getCreationCosts
@@ -71,7 +72,7 @@ export async function syncCreations(db: Client, accountId: string, provider: Pro
                 `simulate_cost(${accountId},${creation.id})`,
                 3
               );
-        await db.execute({
+        const insert = () => db.execute({
           sql: `INSERT INTO creations (
                   id, account_id, created_at, file_type, tool_name, model, project_reference,
                   resolution, duration_seconds, web_url, raw_metadata, estimated_cost, cost_layer,
@@ -101,6 +102,14 @@ export async function syncCreations(db: Client, accountId: string, provider: Pro
             real !== undefined ? 1 : null,
           ],
         });
+        try {
+          await withRetry(insert, `gravar geração ${creation.id}`, 4);
+        } catch (err) {
+          // Não deixa uma geração problemática travar a sincronização inteira.
+          console.error(`[collector] ${accountId}: geração ${creation.id} pulada:`, (err as Error).message);
+          skipped++;
+          continue;
+        }
         if (!maxCreatedAt || creation.createdAt > maxCreatedAt) maxCreatedAt = creation.createdAt;
       }
       // Grava o progresso a cada página: se o processo cair, a próxima coleta continua daqui.
@@ -114,7 +123,7 @@ export async function syncCreations(db: Client, accountId: string, provider: Pro
     };
 
     await withRetry(() => provider.listCreationsSince(since, savePage), `creations_search(${accountId})`);
-    console.log(`[collector] ${accountId}: ${total} gerações novas, ${withRealCost} com custo real`);
+    console.log(`[collector] ${accountId}: ${total} gerações novas, ${withRealCost} com custo real, ${skipped} puladas`);
 
     await recomputeAttribution(db, accountId);
   });
