@@ -70,7 +70,8 @@ export async function callTool<T = unknown>(
   args: Record<string, unknown>
 ): Promise<T> {
   const client = await getMcpClient(accountId);
-  const result = await client.callTool({ name, arguments: args });
+  // Sem timeout explícito uma chamada pendurada travaria a coleta para sempre.
+  const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
   if (result.isError) {
     const text = (result.content as { text?: string }[] | undefined)?.[0]?.text;
     throw new Error(`${name} falhou: ${text ?? "erro sem mensagem"}`);

@@ -88,6 +88,7 @@ export class MagnificProvider implements Provider {
       // Pagina pelo lastPage informado: a página pode vir com menos itens que perPage
       // (o servidor limita o tamanho com full=true) sem ser a última.
       const lastPage = res.pagination?.lastPage;
+      console.log(`[collector] ${this.id}: creations_search página ${page}/${lastPage ?? "?"} (${items.length} itens)`);
       if (items.length === 0 || (lastPage !== undefined ? page >= lastPage : items.length < perPage)) break;
       page++;
       if (page > 1000) break; // guarda-corpo contra loop infinito
