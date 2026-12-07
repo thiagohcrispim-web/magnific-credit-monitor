@@ -1,6 +1,6 @@
 import PQueue from "p-queue";
 import type { Client } from "@libsql/client";
-import type { Provider } from "../providers/types.js";
+import type { CreationRecord, Provider } from "../providers/types.js";
 import { checkCreditAlerts } from "../alerts/alerts.js";
 import { detectCycles } from "../calc/cycles.js";
 import { attributeByInterval, type CreationForAttribution, type SnapshotRow } from "../calc/attribute.js";
@@ -51,66 +51,70 @@ export async function syncCreations(db: Client, accountId: string, provider: Pro
     });
     const since = stateRes.rows[0]?.last_creation_synced_at as string | undefined;
 
-    const creations = await withRetry(
-      () => provider.listCreationsSince(since),
-      `creations_search(${accountId})`
-    );
-
     let maxCreatedAt = since;
-    const realCosts = provider.getCreationCosts
-      ? await withRetry(() => provider.getCreationCosts!(creations.map((c) => c.id)), `creations_cost(${accountId})`)
-      : new Map<string, number>();
-    console.log(`[collector] ${accountId}: ${creations.length} gerações novas, ${realCosts.size} com custo real`);
-    for (const creation of creations) {
-      const real = realCosts.get(creation.id);
-      const estimate =
-        real !== undefined
-          ? { credits: real, layer: "creations_cost" as const }
-          : await withRetry(
-              () => provider.estimateCost(creation),
-              `simulate_cost(${accountId},${creation.id})`,
-              3
-            );
-      await db.execute({
-        sql: `INSERT INTO creations (
-                id, account_id, created_at, file_type, tool_name, model, project_reference,
-                resolution, duration_seconds, web_url, raw_metadata, estimated_cost, cost_layer,
-                attributed_cost, confidence
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET
-                created_at = excluded.created_at, file_type = excluded.file_type, model = excluded.model,
-                resolution = excluded.resolution, duration_seconds = excluded.duration_seconds,
-                estimated_cost = excluded.estimated_cost, cost_layer = excluded.cost_layer,
-                attributed_cost = COALESCE(excluded.attributed_cost, creations.attributed_cost),
-                confidence = COALESCE(excluded.confidence, creations.confidence)`,
-        args: [
-          creation.id,
-          accountId,
-          creation.createdAt,
-          creation.fileType,
-          creation.toolName ?? null,
-          creation.model ?? null,
-          creation.projectReference ?? null,
-          creation.resolution ?? null,
-          creation.durationSeconds ?? null,
-          creation.webUrl ?? null,
-          JSON.stringify(creation.raw),
-          estimate?.credits ?? null,
-          estimate?.layer ?? null,
-          real ?? null,
-          real !== undefined ? 1 : null,
-        ],
-      });
-      if (!maxCreatedAt || creation.createdAt > maxCreatedAt) maxCreatedAt = creation.createdAt;
-    }
+    let total = 0;
+    let withRealCost = 0;
+    const savePage = async (creations: CreationRecord[]) => {
+      if (creations.length === 0) return;
+      const realCosts = provider.getCreationCosts
+        ? await withRetry(() => provider.getCreationCosts!(creations.map((c) => c.id)), `creations_cost(${accountId})`)
+        : new Map<string, number>();
+      total += creations.length;
+      withRealCost += realCosts.size;
+      for (const creation of creations) {
+        const real = realCosts.get(creation.id);
+        const estimate =
+          real !== undefined
+            ? { credits: real, layer: "creations_cost" as const }
+            : await withRetry(
+                () => provider.estimateCost(creation),
+                `simulate_cost(${accountId},${creation.id})`,
+                3
+              );
+        await db.execute({
+          sql: `INSERT INTO creations (
+                  id, account_id, created_at, file_type, tool_name, model, project_reference,
+                  resolution, duration_seconds, web_url, raw_metadata, estimated_cost, cost_layer,
+                  attributed_cost, confidence
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  created_at = excluded.created_at, file_type = excluded.file_type, model = excluded.model,
+                  resolution = excluded.resolution, duration_seconds = excluded.duration_seconds,
+                  estimated_cost = excluded.estimated_cost, cost_layer = excluded.cost_layer,
+                  attributed_cost = COALESCE(excluded.attributed_cost, creations.attributed_cost),
+                  confidence = COALESCE(excluded.confidence, creations.confidence)`,
+          args: [
+            creation.id,
+            accountId,
+            creation.createdAt,
+            creation.fileType,
+            creation.toolName ?? null,
+            creation.model ?? null,
+            creation.projectReference ?? null,
+            creation.resolution ?? null,
+            creation.durationSeconds ?? null,
+            creation.webUrl ?? null,
+            JSON.stringify(creation.raw),
+            estimate?.credits ?? null,
+            estimate?.layer ?? null,
+            real ?? null,
+            real !== undefined ? 1 : null,
+          ],
+        });
+        if (!maxCreatedAt || creation.createdAt > maxCreatedAt) maxCreatedAt = creation.createdAt;
+      }
+      // Grava o progresso a cada página: se o processo cair, a próxima coleta continua daqui.
+      if (maxCreatedAt) {
+        await db.execute({
+          sql: `INSERT INTO sync_state (account_id, last_creation_synced_at) VALUES (?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET last_creation_synced_at = excluded.last_creation_synced_at`,
+          args: [accountId, maxCreatedAt],
+        });
+      }
+    };
 
-    if (maxCreatedAt) {
-      await db.execute({
-        sql: `INSERT INTO sync_state (account_id, last_creation_synced_at) VALUES (?, ?)
-              ON CONFLICT(account_id) DO UPDATE SET last_creation_synced_at = excluded.last_creation_synced_at`,
-        args: [accountId, maxCreatedAt],
-      });
-    }
+    await withRetry(() => provider.listCreationsSince(since, savePage), `creations_search(${accountId})`);
+    console.log(`[collector] ${accountId}: ${total} gerações novas, ${withRealCost} com custo real`);
 
     await recomputeAttribution(db, accountId);
   });

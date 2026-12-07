@@ -34,7 +34,8 @@ function toCreationRecord(item: Record<string, unknown>): CreationRecord {
     resolution: metadata.resolution as string | undefined,
     durationSeconds: metadata.duration as number | undefined,
     webUrl: item.webUrl as string | undefined,
-    raw: item,
+    // Só o essencial: o item completo (prompt, URLs assinadas, mídias) é grande demais.
+    raw: { identifier: item.identifier, tool: item.tool, kind: item.kind, status: item.status, model: item.model },
   };
 }
 
@@ -55,7 +56,10 @@ export class MagnificProvider implements Provider {
     };
   }
 
-  async listCreationsSince(sinceIso: string | undefined): Promise<CreationRecord[]> {
+  async listCreationsSince(
+    sinceIso: string | undefined,
+    onPage?: (records: CreationRecord[]) => Promise<void>
+  ): Promise<CreationRecord[]> {
     const all: CreationRecord[] = [];
     let page = 1;
     const perPage = 50;
@@ -76,7 +80,11 @@ export class MagnificProvider implements Provider {
         const status = it.status as string | undefined;
         return !tool.startsWith("upload") && (status === undefined || status === "completed");
       });
-      all.push(...generations.map(toCreationRecord));
+      const records = generations.map(toCreationRecord);
+      // Com onPage, entrega e descarta página a página: o payload completo de milhares
+      // de gerações (prompts, mídias) estoura a memória do plano free.
+      if (onPage) await onPage(records);
+      else all.push(...records);
       // Pagina pelo lastPage informado: a página pode vir com menos itens que perPage
       // (o servidor limita o tamanho com full=true) sem ser a última.
       const lastPage = res.pagination?.lastPage;

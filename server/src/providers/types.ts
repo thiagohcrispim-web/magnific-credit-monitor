@@ -34,7 +34,10 @@ export interface Provider {
   readonly id: string;
   getBalance(): Promise<BalanceSnapshot>;
   /** Busca criações criadas estritamente depois de `sinceIso`, paginando até o fim. */
-  listCreationsSince(sinceIso: string | undefined): Promise<CreationRecord[]>;
+  listCreationsSince(
+    sinceIso: string | undefined,
+    onPage?: (records: CreationRecord[]) => Promise<void>
+  ): Promise<CreationRecord[]>;
   listProjects(): Promise<{ reference: string; name: string }[]>;
   estimateCost(creation: CreationRecord): Promise<CostEstimate | undefined>;
   /** Créditos realmente cobrados por criação, quando o provedor informa. */
