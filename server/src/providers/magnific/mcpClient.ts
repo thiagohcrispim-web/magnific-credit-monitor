@@ -48,10 +48,12 @@ const clients = new Map<string, Client>();
 
 /** Cliente MCP autenticado para uma conta Magnific específica, com token sob demanda. */
 export async function getMcpClient(accountId: string): Promise<Client> {
+  // Sempre passa por getAccessToken: se o token expirou, ele renova e descarta o
+  // client em cache (que carrega o header antigo e passaria a dar "Unauthenticated").
+  const accessToken = await getAccessToken(accountId);
   const existing = clients.get(accountId);
   if (existing) return existing;
 
-  const accessToken = await getAccessToken(accountId);
   const transport = new StreamableHTTPClientTransport(new URL(config.magnific.mcpUrl), {
     requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
   });
