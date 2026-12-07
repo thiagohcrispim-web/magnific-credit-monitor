@@ -54,25 +54,35 @@ async function main() {
     });
   }
 
+  const startCollectors: (() => void)[] = [];
   if (!config.mock) {
     for (const account of config.accounts) {
       const provider = new MagnificProvider(account.id);
+      let running = false;
       const runCollection = async () => {
+        // A primeira coleta pode levar minutos (milhares de gerações): não sobrepõe execuções.
+        if (running) return;
+        running = true;
         try {
           await collectBalanceSnapshot(db, account.id, provider);
           await syncCreations(db, account.id, provider);
         } catch (err) {
           app.log.error({ err, accountId: account.id }, "falha na coleta");
+        } finally {
+          running = false;
         }
       };
-      await runCollection(); // coleta ao abrir
-      const cronExpr = `*/${config.snapshotIntervalMinutes} * * * *`;
-      cron.schedule(cronExpr, runCollection);
-      app.log.info(`[collector] agendado para ${account.id} a cada ${config.snapshotIntervalMinutes}min`);
+      startCollectors.push(() => {
+        void runCollection(); // coleta ao abrir, sem segurar a subida do servidor
+        const cronExpr = `*/${config.snapshotIntervalMinutes} * * * *`;
+        cron.schedule(cronExpr, runCollection);
+        app.log.info(`[collector] agendado para ${account.id} a cada ${config.snapshotIntervalMinutes}min`);
+      });
     }
   }
 
   await app.listen({ host: "0.0.0.0", port: config.port });
+  startCollectors.forEach((start) => start());
   console.log(`\nMagnific Credit Monitor rodando em http://localhost:${config.port} (modo ${config.mock ? "MOCK" : "real"})\n`);
 }
 

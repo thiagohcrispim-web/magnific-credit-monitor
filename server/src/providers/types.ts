@@ -23,7 +23,7 @@ export interface CreationRecord {
 
 export interface CostEstimate {
   credits: number;
-  layer: "simulate_cost" | "model_table" | "tool_table" | "file_type_table";
+  layer: "creations_cost" | "simulate_cost" | "model_table" | "tool_table" | "file_type_table";
 }
 
 /**
@@ -37,4 +37,6 @@ export interface Provider {
   listCreationsSince(sinceIso: string | undefined): Promise<CreationRecord[]>;
   listProjects(): Promise<{ reference: string; name: string }[]>;
   estimateCost(creation: CreationRecord): Promise<CostEstimate | undefined>;
+  /** Créditos realmente cobrados por criação, quando o provedor informa. */
+  getCreationCosts?(ids: string[]): Promise<Map<string, number>>;
 }

@@ -19,12 +19,17 @@ function mapFileType(raw: unknown): FileType {
 
 function toCreationRecord(item: Record<string, unknown>): CreationRecord {
   const metadata = (item.metadata as Record<string, unknown>) ?? {};
+  const model = item.model as { slug?: string; name?: string } | string | undefined;
+  const modelName =
+    typeof model === "string" ? model : model?.name ?? model?.slug ?? (metadata.slug as string | undefined);
+  const created = new Date(item.createdAt as string);
   return {
     id: item.identifier as string,
-    createdAt: item.createdAt as string,
-    fileType: mapFileType(item.fileType ?? metadata.fileType),
+    // Normaliza para ISO em UTC ("...Z"), o mesmo formato dos snapshots, para comparar como texto.
+    createdAt: isNaN(created.getTime()) ? (item.createdAt as string) : created.toISOString(),
+    fileType: mapFileType(item.kind ?? item.fileType ?? metadata.fileType),
     toolName: item.tool as string | undefined,
-    model: (metadata.mode as string) ?? (metadata.slug as string) ?? undefined,
+    model: modelName,
     projectReference: item.projectReference as string | undefined,
     resolution: metadata.resolution as string | undefined,
     durationSeconds: metadata.duration as number | undefined,
@@ -65,7 +70,13 @@ export class MagnificProvider implements Provider {
         orderDirection: "asc",
       });
       const items = res.items ?? [];
-      all.push(...items.map(toCreationRecord));
+      // Uploads de referência e gerações que não terminaram não consomem créditos.
+      const generations = items.filter((it) => {
+        const tool = String(it.tool ?? "");
+        const status = it.status as string | undefined;
+        return !tool.startsWith("upload") && (status === undefined || status === "completed");
+      });
+      all.push(...generations.map(toCreationRecord));
       if (items.length < perPage) break;
       page++;
       if (page > 200) break; // guarda-corpo contra loop infinito
@@ -76,6 +87,23 @@ export class MagnificProvider implements Provider {
   async listProjects(): Promise<{ reference: string; name: string }[]> {
     const res = await callTool<{ items: { reference: string; name: string }[] }>(this.id, "folders_list", {});
     return (res.items ?? []).map((f) => ({ reference: f.reference, name: f.name }));
+  }
+
+  /** Créditos que cada criação realmente cobrou (líquido de reembolsos), via creations_cost. */
+  async getCreationCosts(ids: string[]): Promise<Map<string, number>> {
+    const costs = new Map<string, number>();
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100);
+      const res = await callTool<{ items?: { identifier: string; credits: number; status: string }[] }>(
+        this.id,
+        "creations_cost",
+        { creationIdentifiers: chunk }
+      );
+      for (const it of res.items ?? []) {
+        if (it.status === "ok" && typeof it.credits === "number") costs.set(it.identifier, it.credits);
+      }
+    }
+    return costs;
   }
 
   async estimateCost(creation: CreationRecord): Promise<CostEstimate | undefined> {

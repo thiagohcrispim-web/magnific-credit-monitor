@@ -5,6 +5,7 @@ import { refreshAccessToken } from "./oauth.js";
 import { getRefreshToken } from "./tokenStore.js";
 import { loadRefreshToken, saveRotatedToken } from "./tokenRotation.js";
 import { getDb } from "../../db/client.js";
+import { decodeToon } from "./toon.js";
 
 interface CachedAuth {
   accessToken: string;
@@ -70,11 +71,19 @@ export async function callTool<T = unknown>(
 ): Promise<T> {
   const client = await getMcpClient(accountId);
   const result = await client.callTool({ name, arguments: args });
+  if (result.isError) {
+    const text = (result.content as { text?: string }[] | undefined)?.[0]?.text;
+    throw new Error(`${name} falhou: ${text ?? "erro sem mensagem"}`);
+  }
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent as T;
+  }
   const content = (result.content as { type: string; text?: string }[] | undefined)?.[0];
   if (!content?.text) return result as T;
   try {
     return JSON.parse(content.text) as T;
   } catch {
-    return content.text as T;
+    // Algumas ferramentas (ex.: creations_search) respondem em TOON, não JSON.
+    return decodeToon(content.text) as T;
   }
 }

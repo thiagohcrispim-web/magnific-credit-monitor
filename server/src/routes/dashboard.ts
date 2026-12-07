@@ -50,11 +50,16 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
       const cycle = cycleRes.rows[0];
       if (!cycle) return reply.code(404).send({ error: "ciclo não encontrado" });
 
+      const startAt = cycle.start_at as string;
+      // Fim exclusivo: o snapshot que fecha o ciclo já pertence ao ciclo seguinte.
+      const endAt = (cycle.end_at as string | null) ?? "9999-12-31";
+
       const creationsRes = await db.execute({
-        sql: `SELECT c.*, p.name as project_name FROM creations c
+        sql: `SELECT c.*, p.name as project_name, ${COST_SQL} as credits FROM creations c
               LEFT JOIN projects p ON p.reference = c.project_reference
-              WHERE c.account_id = ? AND c.created_at >= ? AND c.created_at <= ?`,
-        args: [accountId, cycle.start_at as string, (cycle.end_at as string | null) ?? "9999-12-31"],
+              WHERE c.account_id = ? AND c.created_at >= ? AND c.created_at < ?
+              ORDER BY c.created_at`,
+        args: [accountId, startAt, endAt],
       });
       const creations = creationsRes.rows;
 
@@ -63,54 +68,124 @@ export function registerDashboardRoutes(app: FastifyInstance): void {
       const byModel = groupSum(creations, (c) => (c.model as string) ?? "desconhecido");
       const byProject = groupSum(creations, (c) => (c.project_name as string) ?? "sem projeto");
 
-      const totalAttributed = creations.reduce((s, c) => s + ((c.attributed_cost as number) ?? 0), 0);
-      const realSpentInCycle = (cycle.end_spent as number) - (cycle.start_spent as number);
-      const confidence = realSpentInCycle > 0 ? Math.min(1, totalAttributed / realSpentInCycle) : 1;
+      const byType = summarizeByType(creations.map((c) => ({ file_type: c.file_type, credits: c.credits })));
+      const totalCredits = byType.reduce((s, t) => s + t.credits, 0);
+      const totalGenerations = creations.length;
+      const realCount = creations.filter((c) => c.cost_layer === "creations_cost").length;
+      const confidence = totalGenerations > 0 ? realCount / totalGenerations : 1;
 
       const heaviest = [...byModel].sort((a, b) => b.credits - a.credits)[0];
 
+      // Consumo acumulado e diário vêm das próprias gerações (custo real de cada uma),
+      // não dos snapshots: com o servidor parado não há snapshots, mas há gerações.
+      const dailyMap = new Map<string, { image: number; video: number; audio: number }>();
+      for (const c of creations) {
+        const day = (c.created_at as string).slice(0, 10);
+        const entry = dailyMap.get(day) ?? { image: 0, video: 0, audio: 0 };
+        const type = c.file_type as "image" | "video" | "audio";
+        entry[type] = (entry[type] ?? 0) + Number(c.credits);
+        dailyMap.set(day, entry);
+      }
+      let running = 0;
+      const daily = [...dailyMap.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([day, t]) => {
+          const credits = t.image + t.video + t.audio;
+          running += credits;
+          return { day, ...t, credits, cumulative: running };
+        });
+      const cumulativeSeries = daily.map((d) => ({ takenAt: d.day, spentInCycle: d.cumulative }));
+      const dailyStacked = daily.flatMap((d) =>
+        (["image", "video", "audio"] as const)
+          .filter((t) => d[t] > 0)
+          .map((t) => ({ day: d.day, file_type: t, credits: d[t] }))
+      );
+
       const snapshotsRes = await db.execute({
-        sql: `SELECT taken_at, spent FROM snapshots WHERE account_id = ? AND taken_at >= ? AND taken_at <= ? ORDER BY taken_at`,
-        args: [accountId, cycle.start_at as string, (cycle.end_at as string | null) ?? "9999-12-31"],
+        sql: `SELECT taken_at, spent FROM snapshots WHERE account_id = ? AND taken_at >= ? AND taken_at < ? ORDER BY taken_at`,
+        args: [accountId, startAt, endAt],
       });
-      const cumulativeSeries = snapshotsRes.rows.map((r) => ({
-        takenAt: r.taken_at as string,
-        spentInCycle: (r.spent as number) - (cycle.start_spent as number),
-      }));
-
       const latestSnapshot = snapshotsRes.rows[snapshotsRes.rows.length - 1];
-      const forecast = latestSnapshot
-        ? forecastExhaustion({
-            cycleStartAt: cycle.start_at as string,
-            now: latestSnapshot.taken_at as string,
-            cycleStartSpent: cycle.start_spent as number,
-            currentSpent: latestSnapshot.spent as number,
-            totalPlan: (cycle as Record<string, unknown>).total_plan as number ?? 300000,
-            renewalAt: cycle.end_at as string | undefined,
-          })
-        : undefined;
-
-      const dailyRes = await db.execute({
-        sql: `SELECT substr(created_at,1,10) as day, file_type, SUM(attributed_cost) as credits
-              FROM creations WHERE account_id = ? AND created_at >= ? AND created_at <= ?
-              GROUP BY day, file_type ORDER BY day`,
-        args: [accountId, cycle.start_at as string, (cycle.end_at as string | null) ?? "9999-12-31"],
-      });
+      const forecast =
+        latestSnapshot && !cycle.end_at
+          ? forecastExhaustion({
+              cycleStartAt: startAt,
+              now: latestSnapshot.taken_at as string,
+              cycleStartSpent: cycle.start_spent as number,
+              currentSpent: latestSnapshot.spent as number,
+              totalPlan: ((cycle as Record<string, unknown>).total_plan as number) ?? 300000,
+              renewalAt: cycle.end_at as string | undefined,
+            })
+          : undefined;
 
       return {
         cycle,
         kpis: {
-          spentInCycle: realSpentInCycle,
+          spentInCycle: totalCredits,
+          totalGenerations,
           confidence,
           heaviestItem: heaviest ? { key: heaviest.key, credits: heaviest.credits } : undefined,
         },
+        byType,
         pies: { byFileType, byTool, byModel, byProject },
+        daily,
         cumulativeSeries,
-        dailyStacked: dailyRes.rows,
+        dailyStacked,
         forecast,
       };
     }
   );
+
+  // Lista geração a geração do ciclo (ou de um intervalo from/to), com filtro opcional por tipo.
+  app.get<{
+    Querystring: { accountId: string; cycleId?: string; from?: string; to?: string; type?: string };
+  }>("/api/generations", async (req, reply) => {
+    const { accountId, cycleId, type } = req.query;
+    let { from, to } = req.query;
+    if (cycleId) {
+      const cycleRes = await db.execute({
+        sql: "SELECT start_at, end_at FROM cycles WHERE id = ? AND account_id = ?",
+        args: [cycleId, accountId],
+      });
+      const cycle = cycleRes.rows[0];
+      if (!cycle) return reply.code(404).send({ error: "ciclo não encontrado" });
+      from = cycle.start_at as string;
+      to = (cycle.end_at as string | null) ?? undefined;
+    }
+    const types = ["image", "video", "audio"];
+    const filterType = type && types.includes(type) ? type : undefined;
+    const res = await db.execute({
+      sql: `SELECT c.id, c.created_at, c.file_type, c.tool_name, c.model, c.resolution, c.duration_seconds,
+                   c.web_url, c.cost_layer, ${COST_SQL} as credits
+            FROM creations c
+            WHERE c.account_id = ? AND c.created_at >= ? AND c.created_at < ?
+            ${filterType ? "AND c.file_type = ?" : ""}
+            ORDER BY c.created_at DESC`,
+      args: [accountId, from ?? "0000", to ?? "9999-12-31", ...(filterType ? [filterType] : [])],
+    });
+    const items = res.rows.map((r) => {
+      const fileType = r.file_type as string;
+      return {
+        id: r.id as string,
+        createdAt: r.created_at as string,
+        type: fileType,
+        model: (r.model as string | null) ?? (r.tool_name as string | null) ?? null,
+        // Resolução não se aplica a áudio; duração não se aplica a imagem.
+        resolution: fileType === "audio" ? null : ((r.resolution as string | null) ?? null),
+        durationSeconds: fileType === "image" ? null : ((r.duration_seconds as number | null) ?? null),
+        credits: Number(r.credits),
+        costIsReal: r.cost_layer === "creations_cost",
+        webUrl: (r.web_url as string | null) ?? null,
+      };
+    });
+    const summary = summarizeByType(items.map((i) => ({ file_type: i.type, credits: i.credits })));
+    return {
+      items,
+      summary,
+      totalCredits: summary.reduce((s, t) => s + t.credits, 0),
+      totalGenerations: items.length,
+    };
+  });
 
   app.get<{ Querystring: { accountId: string; cycleId: string; groupBy: string; key: string } }>(
     "/api/creations",
@@ -172,9 +247,36 @@ function groupSum(
   for (const row of rows) {
     const key = keyFn(row);
     const entry = map.get(key) ?? { credits: 0, count: 0 };
-    entry.credits += (row.attributed_cost as number) ?? 0;
+    entry.credits += Number(row.credits ?? row.attributed_cost ?? 0);
     entry.count += 1;
     map.set(key, entry);
   }
   return [...map.entries()].map(([key, v]) => ({ key, ...v })).sort((a, b) => b.credits - a.credits);
+}
+
+/** Custo de uma geração: o real (creations_cost) ou, sem ele, o rateado/estimado. */
+const COST_SQL = "COALESCE(c.attributed_cost, c.estimated_cost, 0)";
+
+export interface TypeSummary {
+  type: "image" | "video" | "audio";
+  count: number;
+  credits: number;
+  countPct: number;
+  creditsPct: number;
+}
+
+/** Quantidade e créditos por tipo (imagem, vídeo, áudio), em números e porcentagem. */
+export function summarizeByType(rows: { file_type: unknown; credits: unknown }[]): TypeSummary[] {
+  const types = ["image", "video", "audio"] as const;
+  const totals = types.map((type) => {
+    const ofType = rows.filter((r) => r.file_type === type);
+    return { type, count: ofType.length, credits: ofType.reduce((s, r) => s + Number(r.credits ?? 0), 0) };
+  });
+  const allCount = totals.reduce((s, t) => s + t.count, 0);
+  const allCredits = totals.reduce((s, t) => s + t.credits, 0);
+  return totals.map((t) => ({
+    ...t,
+    countPct: allCount > 0 ? (t.count / allCount) * 100 : 0,
+    creditsPct: allCredits > 0 ? (t.credits / allCredits) * 100 : 0,
+  }));
 }

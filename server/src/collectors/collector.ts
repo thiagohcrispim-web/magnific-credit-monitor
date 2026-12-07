@@ -57,19 +57,32 @@ export async function syncCreations(db: Client, accountId: string, provider: Pro
     );
 
     let maxCreatedAt = since;
+    const realCosts = provider.getCreationCosts
+      ? await withRetry(() => provider.getCreationCosts!(creations.map((c) => c.id)), `creations_cost(${accountId})`)
+      : new Map<string, number>();
+    console.log(`[collector] ${accountId}: ${creations.length} gerações novas, ${realCosts.size} com custo real`);
     for (const creation of creations) {
-      const estimate = await withRetry(
-        () => provider.estimateCost(creation),
-        `simulate_cost(${accountId},${creation.id})`,
-        3
-      );
+      const real = realCosts.get(creation.id);
+      const estimate =
+        real !== undefined
+          ? { credits: real, layer: "creations_cost" as const }
+          : await withRetry(
+              () => provider.estimateCost(creation),
+              `simulate_cost(${accountId},${creation.id})`,
+              3
+            );
       await db.execute({
         sql: `INSERT INTO creations (
                 id, account_id, created_at, file_type, tool_name, model, project_reference,
-                resolution, duration_seconds, web_url, raw_metadata, estimated_cost, cost_layer
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                resolution, duration_seconds, web_url, raw_metadata, estimated_cost, cost_layer,
+                attributed_cost, confidence
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(id) DO UPDATE SET
-                estimated_cost = excluded.estimated_cost, cost_layer = excluded.cost_layer`,
+                created_at = excluded.created_at, file_type = excluded.file_type, model = excluded.model,
+                resolution = excluded.resolution, duration_seconds = excluded.duration_seconds,
+                estimated_cost = excluded.estimated_cost, cost_layer = excluded.cost_layer,
+                attributed_cost = COALESCE(excluded.attributed_cost, creations.attributed_cost),
+                confidence = COALESCE(excluded.confidence, creations.confidence)`,
         args: [
           creation.id,
           accountId,
@@ -84,6 +97,8 @@ export async function syncCreations(db: Client, accountId: string, provider: Pro
           JSON.stringify(creation.raw),
           estimate?.credits ?? null,
           estimate?.layer ?? null,
+          real ?? null,
+          real !== undefined ? 1 : null,
         ],
       });
       if (!maxCreatedAt || creation.createdAt > maxCreatedAt) maxCreatedAt = creation.createdAt;
@@ -129,7 +144,8 @@ async function recomputeAttribution(db: Client, accountId: string): Promise<void
   const snapshots = snapshotsRes.rows as unknown as SnapshotRow[];
 
   const creationsRes = await db.execute({
-    sql: "SELECT id, created_at, estimated_cost FROM creations WHERE account_id = ?",
+    // Criações com custo real (creations_cost) não precisam de rateio.
+    sql: "SELECT id, created_at, estimated_cost FROM creations WHERE account_id = ? AND (cost_layer IS NULL OR cost_layer != 'creations_cost')",
     args: [accountId],
   });
   const creations = creationsRes.rows as unknown as CreationForAttribution[];
