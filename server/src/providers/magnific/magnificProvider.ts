@@ -8,7 +8,7 @@ interface AccountBalanceResponse {
 
 interface CreationsSearchResponse {
   items: Record<string, unknown>[];
-  pagination: { total: number; page: number; perPage: number };
+  pagination?: { total?: number; currentPage?: number; lastPage?: number; perPage?: number };
 }
 
 function mapFileType(raw: unknown): FileType {
@@ -77,9 +77,12 @@ export class MagnificProvider implements Provider {
         return !tool.startsWith("upload") && (status === undefined || status === "completed");
       });
       all.push(...generations.map(toCreationRecord));
-      if (items.length < perPage) break;
+      // Pagina pelo lastPage informado: a página pode vir com menos itens que perPage
+      // (o servidor limita o tamanho com full=true) sem ser a última.
+      const lastPage = res.pagination?.lastPage;
+      if (items.length === 0 || (lastPage !== undefined ? page >= lastPage : items.length < perPage)) break;
       page++;
-      if (page > 200) break; // guarda-corpo contra loop infinito
+      if (page > 1000) break; // guarda-corpo contra loop infinito
     }
     return all;
   }
